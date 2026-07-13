@@ -1,0 +1,16 @@
+{
+  "documentType": "consult_note",
+  "documentTypeConfidence": 100,
+  "patientName": "Okafor, David",
+  "patientDOB": "1979-06-25",
+  "patientPHN": "9011 223 344",
+  "keyFields": {
+    "consultant": "Dr. A. Whitfield, MD FRCPC",
+    "referringProvider": "Westside Family Practice",
+    "reasonForConsult": "Post-MI follow-up, six weeks.",
+    "history": "45-year-old gentleman seen in follow-up six weeks post-myocardial infarction.",
+    "assessment": "BP 128/78. Tolerating bisoprolol well. No chest pain.",
+    "plan": "Continue current regimen. Repeat lipid panel in three months. Follow up with family MD."
+  },
+  "patientPhone": null
+}

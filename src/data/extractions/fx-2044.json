@@ -1,0 +1,17 @@
+{
+  "documentType": "prescription",
+  "documentTypeConfidence": 100,
+  "patientName": "Chen, Margaret",
+  "patientDOB": "1958-03-12",
+  "patientPHN": "9876 543 210",
+  "keyFields": {
+    "orderingProvider": "Westside Family Practice",
+    "medications": [
+      "Metformin 500 mg - 1 tab PO BID - 90 day supply",
+      "Ramipril 5 mg - 1 cap PO daily - 90 day supply"
+    ],
+    "lastDispensedDate": "2026-03-18",
+    "refillsRemaining": "No refills remaining"
+  },
+  "patientPhone": null
+}

@@ -1,0 +1,44 @@
+{
+  "documentType": "lab_result",
+  "documentTypeConfidence": 100,
+  "patientName": "Sandhu, Priya",
+  "patientDOB": "1990-09-14",
+  "patientPHN": "9555 667 788",
+  "keyFields": {
+    "orderingProvider": "Dr. R. Patel",
+    "collectionDate": "2026-06-20 07:05",
+    "reportTitle": "Complete Blood Count",
+    "testResults": [
+      {
+        "name": "Hemoglobin",
+        "value": "131",
+        "unit": "g/L",
+        "referenceRange": "135-175",
+        "interpretation": null
+      },
+      {
+        "name": "White Blood Cells",
+        "value": "13.8",
+        "unit": "x10^9/L",
+        "referenceRange": "4.0-11.0",
+        "interpretation": "H"
+      },
+      {
+        "name": "Platelets",
+        "value": "265",
+        "unit": "x10^9/L",
+        "referenceRange": "150-400",
+        "interpretation": null
+      },
+      {
+        "name": "Hematocrit",
+        "value": "0.41",
+        "unit": null,
+        "referenceRange": "0.40-0.50",
+        "interpretation": null
+      }
+    ],
+    "comment": "Mild leukocytosis. Clinical correlation advised."
+  },
+  "patientPhone": null
+}

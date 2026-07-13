@@ -1,0 +1,16 @@
+{
+  "documentType": "imaging_report",
+  "documentTypeConfidence": 100,
+  "patientName": "Tremblay, Robert",
+  "patientDOB": "1948-07-19",
+  "patientPHN": "9777 889 900",
+  "keyFields": {
+    "orderingProvider": "Dr. M. Lau, MD FRCPC",
+    "studyType": "Chest X-ray",
+    "studyDate": "2026-06-20",
+    "bodyPart": "Chest, PA and Lateral",
+    "findings": "Lungs are clear. Heart size normal. No pleural effusion. No pneumothorax. Bony thorax unremarkable.",
+    "impression": "No acute cardiopulmonary process."
+  },
+  "patientPhone": null
+}

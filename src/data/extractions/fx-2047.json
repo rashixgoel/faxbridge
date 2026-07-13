@@ -1,0 +1,15 @@
+{
+  "documentType": "referral",
+  "documentTypeConfidence": 100,
+  "patientName": "Okonkwo, Amara",
+  "patientDOB": "1992-08-04",
+  "patientPHN": "9244 110 836",
+  "keyFields": {
+    "orderingProvider": "Dr. N. Reyes",
+    "referralReason": "Referring the above patient to establish ongoing primary care. Seen in urgent care this week; no current family physician.",
+    "urgency": null,
+    "referredTo": "Westside Family Practice",
+    "clinicalHistory": "Acute issue now resolved. Recommend intake and follow-up. Brief summary and recent results attached."
+  },
+  "patientPhone": null
+}

@@ -1,0 +1,12 @@
+{
+  "documentType": "unknown",
+  "documentTypeConfidence": 50,
+  "patientName": "Margaret Chen",
+  "patientDOB": null,
+  "patientPHN": null,
+  "keyFields": {
+    "referringProvider": "S. Whitmore",
+    "referralReason": "Request for complete clinical record from January 2024 to the present date"
+  },
+  "patientPhone": null
+}
