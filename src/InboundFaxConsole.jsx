@@ -1,8 +1,9 @@
-import { useState, useEffect, useMemo } from "react";
+import { useState, useEffect, useMemo, useRef } from "react";
 import {
   FileText, FlaskConical, ScanLine, Inbox, Check, AlertTriangle,
-  ArrowRight, Clock, ShieldCheck, CheckCircle2, Building2, ClipboardList
+  ArrowRight, Clock, ShieldCheck, CheckCircle2, Building2, ClipboardList, Upload
 } from "lucide-react";
+import { buildFhirBundle } from "./lib/buildFhir.js";
 
 // ---------------------------------------------------------------------------
 // Inbound — intelligent fax handling for Canadian clinics (concept prototype)
@@ -25,6 +26,140 @@ const ROSTER = [
 ];
 const patientById = (id) => ROSTER.find((p) => p.id === id);
 
+function formatTestResult(r) {
+  const flags = { H: ' ▲', HH: ' ▲▲', L: ' ▼', LL: ' ▼▼', A: ' !' };
+  const flag = r.interpretation ? (flags[r.interpretation] ?? '') : '';
+  return ([r.value, r.unit].filter(Boolean).join(' ') + flag).trim();
+}
+
+// ── Roster matching ───────────────────────────────────────────────────────────
+function matchToRoster({ patientPHN, patientDOB, patientName }) {
+  // Rule B: no identifiers at all → cannot attribute to any chart
+  if (!patientName && !patientDOB && !patientPHN) {
+    return { matchId: null, matchConf: 0, candidates: [], allIdentifiersNull: true };
+  }
+
+  const digits = (s) => (s || '').replace(/\D/g, '');
+  const extractedPHN = digits(patientPHN);
+
+  // Exact PHN hit → very high confidence
+  if (extractedPHN.length >= 9) {
+    const hit = ROSTER.find((p) => digits(p.phn) === extractedPHN);
+    if (hit) return { matchId: hit.id, matchConf: 0.97, candidates: [hit.id] };
+  }
+
+  // Rule A: name-only match (no PHN, no DOB) — lower threshold; never auto-file
+  const nameOnly = !extractedPHN && !patientDOB;
+
+  const nameLower = (patientName || '').toLowerCase();
+  const scored = ROSTER.map((p) => {
+    let score = 0;
+    if (patientDOB && p.dob === patientDOB) score += 0.5;
+    const words = nameLower.split(/\s+/).filter((w) => w.length > 2);
+    const pName = p.name.toLowerCase();
+    const hits = words.filter((w) => pName.includes(w));
+    if (words.length > 0) score += (hits.length / words.length) * 0.5;
+    return { p, score };
+  }).filter((s) => nameOnly ? s.score > 0 : s.score > 0.25)
+    .sort((a, b) => b.score - a.score);
+
+  if (scored.length === 0) return { matchId: null, matchConf: 0, candidates: [] };
+  const best = scored[0];
+
+  if (nameOnly) {
+    return { matchId: null, matchConf: best.score, candidates: scored.map((s) => s.p.id), nameOnly: true };
+  }
+
+  const nearBest = scored.filter((s) => s.score >= best.score - 0.08);
+  const candidates = nearBest.map((s) => s.p.id);
+  if (best.score >= AUTO_FILE_THRESHOLD && nearBest.length === 1) {
+    return { matchId: best.p.id, matchConf: best.score, candidates };
+  }
+  return { matchId: null, matchConf: best.score, candidates };
+}
+
+// ── Build a scripted fax entry from real extraction JSON ──────────────────────
+function scriptedFax(meta, extracted) {
+  const { documentType, documentTypeConfidence, patientName, patientDOB, patientPHN, patientPhone, keyFields = {} } = extracted;
+
+  const typeMap = {
+    referral: 'Referral', lab_result: 'Lab result',
+    imaging_report: 'Diagnostic imaging report',
+    consult_note: 'Specialist consult note',
+    prescription: 'Prescription renewal', unknown: null,
+  };
+  const type = typeMap[documentType] ?? null;
+  const typeConf = (documentTypeConfidence ?? 0) / 100;
+
+  const { matchId, matchConf, candidates, allIdentifiersNull, nameOnly } = matchToRoster(extracted);
+  const matchedPatient = matchId ? patientById(matchId) : null;
+  const autoFile = !!(matchId && matchConf >= AUTO_FILE_THRESHOLD && type && typeConf >= AUTO_FILE_THRESHOLD);
+  const hasPatientInfo = !!(patientName || patientPHN || patientDOB);
+  const isNewPatient = !matchId && candidates.length === 0 && hasPatientInfo && !allIdentifiersNull;
+
+  let reviewReason = '';
+  if (!autoFile) {
+    if (allIdentifiersNull) {
+      reviewReason = 'This document has no readable patient identifiers. It cannot be attributed to any chart and requires manual handling.';
+    } else if (isNewPatient) {
+      reviewReason = 'No chart on the roster matches this name, date of birth, or health number. This looks like a new patient — please verify and create a chart if appropriate.';
+    } else if (nameOnly && candidates.length > 1) {
+      reviewReason = 'Only a patient name is readable — no PHN or date of birth to confirm the match. More than one chart matches this name. Confirm identity before filing.';
+    } else if (candidates.length > 1) {
+      reviewReason = 'More than one roster patient partially matches this document. Please confirm the correct patient before filing.';
+    } else {
+      reviewReason = 'The patient match or document type confidence is below the auto-file threshold. Please verify both before filing.';
+    }
+  }
+
+  const fields = [];
+  Object.entries(keyFields).forEach(([k, v]) => {
+    if (typeof v === 'string' && v && fields.length < 5)
+      fields.push([k.replace(/([A-Z])/g, ' $1').replace(/^[a-z]/, (c) => c.toUpperCase()), v]);
+  });
+  if (Array.isArray(keyFields.testResults)) {
+    keyFields.testResults.slice(0, 3).forEach((r) => {
+      const val = formatTestResult(r);
+      if (r.name && val && fields.length < 8) fields.push([r.name, val]);
+    });
+  }
+
+  const fhirResources = buildFhirBundle(extracted).entry.map((e) => e.resource);
+  const derivedStatus = autoFile ? 'filed' : 'review';
+  const status = meta.initialStatus || derivedStatus;
+
+  return {
+    id: meta.id,
+    from: meta.from,
+    channel: meta.channel || 'Cloud fax',
+    receivedAt: meta.receivedAt,
+    pages: meta.pages || 1,
+    pdfUrl: meta.pdfUrl || null,
+    lowQuality: meta.lowQuality || false,
+    type,
+    typeConf,
+    matchId: autoFile ? matchId : null,
+    matchConf: matchConf || null,
+    candidates,
+    routedTo: autoFile && matchedPatient ? `EMR · ${matchedPatient.name}` : null,
+    status,
+    filedBy: autoFile && status !== 'processing' ? 'auto' : null,
+    dataVerified: false,
+    reviewReason: autoFile ? undefined : reviewReason,
+    isNewPatient: isNewPatient || undefined,
+    allIdentifiersNull: allIdentifiersNull || undefined,
+    newDemographics: isNewPatient ? {
+      name: patientName || 'Unknown',
+      dob: patientDOB || '—',
+      phn: patientPHN ? String(patientPHN) : '—',
+      sex: '—',
+      phone: patientPhone || '—',
+    } : undefined,
+    fields,
+    fhirResources,
+  };
+}
+
 const DOC_TYPES = [
   "Specialist consult note",
   "Lab result",
@@ -44,158 +179,218 @@ const TYPE_ICON = {
 };
 
 const initialFaxes = [
-  {
-    id: "FX-2041", from: "Cardiology — St. Paul's Hospital", channel: "Cloud fax",
-    receivedAt: "08:14", pages: 2,
-    type: "Specialist consult note", typeConf: 0.97,
-    matchId: "p3", matchConf: 0.98, candidates: ["p3"],
-    routedTo: "Accuro · David Okafor", status: "filed", filedBy: "auto", dataVerified: false,
-    fields: [
-      ["Reason", "Post-MI follow-up, 6 weeks"],
-      ["Blood pressure", "128 / 78"],
-      ["Plan", "Continue bisoprolol, repeat lipids in 3 mo"],
-    ],
-    doc: {
-      heading: "CARDIOLOGY CONSULTATION", subhead: "St. Paul's Hospital · Vancouver, BC",
-      meta: [["Re", "David Okafor"], ["PHN", "9011 223 344"], ["DOB", "1979-06-25"]],
-      body: [
-        "Thank you for referring this 45-year-old gentleman seen in follow-up six weeks post-MI.",
-        "BP today 128/78. Tolerating bisoprolol well. No further chest pain.",
-        "Plan: continue current regimen, repeat lipid panel in three months.",
-      ],
-    },
-  },
-  {
-    id: "FX-2042", from: "LifeLabs", channel: "Cloud fax",
-    receivedAt: "08:31", pages: 1,
-    type: "Lab result", typeConf: 0.99,
-    matchId: "p4", matchConf: 0.96, candidates: ["p4"],
-    routedTo: "Accuro · Priya Sandhu", status: "filed", filedBy: "auto", dataVerified: false,
-    fields: [
-      ["Panel", "Complete blood count"],
-      ["Hemoglobin", "131 g/L"],
-      ["WBC", "13.8 ×10⁹/L  ▲ high"],
-      ["Platelets", "265 ×10⁹/L"],
-    ],
-    doc: {
-      heading: "LABORATORY REPORT", subhead: "LifeLabs · Final",
-      meta: [["Patient", "Sandhu, Priya"], ["PHN", "9555 667 788"], ["Collected", "Today 07:05"]],
-      body: [
-        "COMPLETE BLOOD COUNT",
-        "Hemoglobin .............. 131 g/L",
-        "White blood cells ....... 13.8  (H)",
-        "Platelets ............... 265",
-      ],
-    },
-  },
-  {
-    id: "FX-2043", from: "Fraser Health · Medical Imaging", channel: "Cloud fax",
-    receivedAt: "09:02", pages: 1,
-    type: "Diagnostic imaging report", typeConf: 0.95,
-    matchId: "p6", matchConf: 0.94, candidates: ["p6"],
-    routedTo: "Accuro · Robert Tremblay", status: "filed", filedBy: "auto", dataVerified: false,
-    fields: [
-      ["Study", "Chest X-ray, PA + lateral"],
-      ["Impression", "No acute cardiopulmonary process"],
-    ],
-    doc: {
-      heading: "DIAGNOSTIC IMAGING", subhead: "Fraser Health · Surrey, BC",
-      meta: [["Patient", "Tremblay, Robert"], ["PHN", "9777 889 900"], ["Exam", "Chest X-ray"]],
-      body: [
-        "CHEST, PA AND LATERAL",
-        "Lungs clear. Heart size normal. No effusion.",
-        "IMPRESSION: No acute cardiopulmonary process.",
-      ],
-    },
-  },
-  {
-    id: "FX-2044", from: "Beacon Law LLP · Records dept", channel: "Cloud fax",
-    receivedAt: "09:20", pages: 3,
-    type: "Records request", typeConf: 0.91,
-    matchId: null, matchConf: 0.62, candidates: ["p1", "p2"],
-    routedTo: null, status: "review", filedBy: null,
-    reviewReason: "Two patients on the roster match the name on this request, and the health number on the cover page is partly cut off. Confirm the chart before anything is released.",
-    fields: [
-      ["Requested by", "Beacon Law LLP"],
-      ["Records", "Full chart, 2019–present"],
-      ["Authorization", "Signed consent attached (p.2)"],
-    ],
-    doc: {
-      heading: "REQUEST FOR MEDICAL RECORDS", subhead: "Beacon Law LLP",
-      meta: [["Re", "Margaret␣C█████"], ["PHN", "9█76 5██ ███"], ["DOB", "—"]],
-      body: [
-        "Please provide a complete copy of the medical chart for the",
-        "above-named patient from 2019 to present. Signed authorization",
-        "is enclosed on page 2 of this transmission.",
-      ],
-    },
-  },
-  {
-    id: "FX-2045", from: "Unrecognized sender", channel: "Cloud fax",
-    receivedAt: "09:41", pages: 2,
-    type: null, typeConf: 0.48,
-    matchId: null, matchConf: null, candidates: [],
-    routedTo: null, status: "review", filedBy: null,
-    reviewReason: "The scan came through faint and partly handwritten. The document type couldn't be read with enough confidence to route it. Set the type and patient to file it.",
-    fields: [],
-    lowQuality: true,
-    doc: {
-      heading: "RE: PATIENT", subhead: "Handwritten cover sheet",
-      meta: [["From", "(illegible)"], ["Re", "(handwritten)"]],
-      body: [
-        "Please see attached re: above patient, kindly",
-        "review and advise. Will fax labs separately.",
-        "Many thanks, Dr. (signature)",
-      ],
-    },
-  },
-  {
-    id: "FX-2046", from: "Sunrise Family Pharmacy", channel: "Cloud fax",
-    receivedAt: "09:58", pages: 1,
-    type: "Prescription renewal", typeConf: 0.96,
-    matchId: "p2", matchConf: 0.93, candidates: ["p2"],
-    routedTo: "Accuro · Margaret Chan", status: "processing", filedBy: null,
-    fields: [
-      ["Medication", "Levothyroxine 75 mcg"],
-      ["Request", "90-day renewal"],
-    ],
-    doc: {
-      heading: "PRESCRIPTION RENEWAL REQUEST", subhead: "Sunrise Family Pharmacy",
-      meta: [["Patient", "Chan, Margaret"], ["PHN", "9123 456 789"], ["Med", "Levothyroxine 75 mcg"]],
-      body: [
-        "Patient requesting renewal of levothyroxine 75 mcg.",
-        "Last filled 88 days ago. Please authorize 90-day supply.",
-      ],
-    },
-  },
-  {
-    id: "FX-2047", from: "Burnaby Urgent Care · Dr. N. Reyes", channel: "Cloud fax",
-    receivedAt: "10:12", pages: 2,
-    type: "Referral", typeConf: 0.93,
-    matchId: null, matchConf: 0, candidates: [],
-    routedTo: null, status: "review", filedBy: null,
-    isNewPatient: true,
-    reviewReason: "No chart on the roster matches this name, date of birth, or health number. We checked the closest names and PHNs to rule out an existing chart under a different spelling, and the health number passes the provincial registry format check. This looks like a genuinely new patient. The tool will not create a chart on its own.",
-    newDemographics: {
-      name: "Amara Okonkwo", dob: "1992-08-04", phn: "9244 110 836",
-      sex: "F", phone: "604-555-0173",
-    },
-    fields: [
-      ["Referral reason", "New patient, establish primary care"],
-      ["From", "Burnaby Urgent Care"],
-      ["Summary", "Recent ED visit, needs ongoing follow-up"],
-    ],
-    doc: {
-      heading: "REFERRAL TO ESTABLISH CARE", subhead: "Burnaby Urgent Care",
-      meta: [["Re", "Okonkwo, Amara"], ["PHN", "9244 110 836"], ["DOB", "1992-08-04"]],
-      body: [
-        "Referring the above patient to establish ongoing primary care.",
-        "Seen in urgent care this week; no current family physician.",
-        "Brief summary and recent results attached. Thank you.",
-      ],
-    },
-  },
+  scriptedFax(
+    { id: "FX-2041", from: "Cardiology — St. Paul's Hospital", receivedAt: "08:14", pages: 2,
+      pdfUrl: "/faxes/fax-1-consult-okafor.pdf" },
+    { documentType: "consult_note", documentTypeConfidence: 100,
+      patientName: "David Okafor", patientDOB: "1979-06-25", patientPHN: "9011 223 344",
+      keyFields: {
+        consultant: "Dr. R. Patel, Cardiologist",
+        referringProvider: "Dr. S. Mehta, Family Medicine",
+        reasonForConsult: "Post-MI follow-up, 6 weeks",
+        assessment: "Stable post-MI. BP 128/78. Tolerating bisoprolol well. No further chest pain.",
+        plan: "Continue bisoprolol, repeat lipid panel in 3 months.",
+      } }
+  ),
+  scriptedFax(
+    { id: "FX-2042", from: "LifeLabs", receivedAt: "08:31", pages: 1,
+      pdfUrl: "/faxes/fax-2-lab-sandhu.pdf" },
+    { documentType: "lab_result", documentTypeConfidence: 100,
+      patientName: "Priya Sandhu", patientDOB: "1990-09-14", patientPHN: "9555 667 788",
+      keyFields: {
+        orderingProvider: "Dr. S. Mehta",
+        collectionDate: "2026-07-13",
+        reportTitle: "Complete Blood Count",
+        testResults: [
+          { name: "Hemoglobin",       value: "131",  unit: "g/L",      referenceRange: "120–160 g/L",    interpretation: "N" },
+          { name: "White Blood Cells", value: "13.8", unit: "×10⁹/L", referenceRange: "4.0–11.0 ×10⁹/L", interpretation: "H" },
+          { name: "Platelets",        value: "265",  unit: "×10⁹/L", referenceRange: "150–400 ×10⁹/L",  interpretation: "N" },
+        ],
+      } }
+  ),
+  scriptedFax(
+    { id: "FX-2043", from: "Fraser Health · Medical Imaging", receivedAt: "09:02", pages: 1,
+      pdfUrl: "/faxes/fax-3-imaging-tremblay.pdf" },
+    { documentType: "imaging_report", documentTypeConfidence: 100,
+      patientName: "Robert Tremblay", patientDOB: "1948-07-19", patientPHN: "9777 889 900",
+      keyFields: {
+        orderingProvider: "Dr. S. Mehta",
+        studyType: "Chest X-ray, PA and lateral",
+        studyDate: "2026-07-13",
+        bodyPart: "Chest",
+        findings: "Lungs clear. Heart size normal. No pleural effusion.",
+        impression: "No acute cardiopulmonary process.",
+      } }
+  ),
+  scriptedFax(
+    { id: "FX-2044", from: "Beacon Law LLP · Records dept", receivedAt: "09:20", pages: 3,
+      pdfUrl: "/faxes/fax-5-records-request-ambiguous.pdf" },
+    { documentType: "unknown", documentTypeConfidence: 50,
+      patientName: "Margaret Chen", patientDOB: null, patientPHN: null,
+      keyFields: {
+        referralReason: "Release of medical records 2019–present",
+        relevantHistory: "Signed authorization attached. PHN on cover page partly cut off. No date of birth provided.",
+      } }
+  ),
+  scriptedFax(
+    { id: "FX-2045", from: "Unrecognized sender", receivedAt: "09:41", pages: 2,
+      pdfUrl: "/faxes/fax-6-unreadable-scan.pdf", lowQuality: true },
+    { documentType: "referral", documentTypeConfidence: 95,
+      patientName: null, patientDOB: null, patientPHN: null,
+      keyFields: {
+        orderingProvider: "Dr. (signature illegible)",
+        referralReason: "See attached re: above patient — please review and advise.",
+      } }
+  ),
+  scriptedFax(
+    { id: "FX-2046", from: "Sunrise Family Pharmacy", receivedAt: "09:58", pages: 1,
+      pdfUrl: "/faxes/fax-4-rx-chen.pdf", initialStatus: "processing" },
+    { documentType: "prescription", documentTypeConfidence: 100,
+      patientName: "Margaret Chen", patientDOB: "1958-03-12", patientPHN: "9876 543 210",
+      keyFields: {
+        orderingProvider: "Dr. S. Mehta",
+        medication: "Levothyroxine",
+        strength: "75 mcg",
+        dosage: "Once daily",
+        frequency: "Once daily",
+        quantity: "90",
+        refills: "2",
+      } }
+  ),
+  scriptedFax(
+    { id: "FX-2047", from: "Burnaby Urgent Care · Dr. N. Reyes", receivedAt: "10:12", pages: 2,
+      pdfUrl: "/faxes/fax-7-referral-okonkwo.pdf" },
+    { documentType: "referral", documentTypeConfidence: 100,
+      patientName: "Amara Okonkwo", patientDOB: "1992-08-04", patientPHN: "9244 110 836",
+      patientPhone: "604-555-0173",
+      keyFields: {
+        orderingProvider: "Burnaby Urgent Care · Dr. N. Reyes",
+        referralReason: "New patient, establish primary care",
+        relevantHistory: "Seen in urgent care this week. No current family physician. Needs ongoing follow-up.",
+        referredTo: "Westside Family Practice",
+      } }
+  ),
 ];
+
+// ── Build a fax entry from /api/extract JSON ──────────────────────────────────
+function extractedToFax(extracted) {
+  const { documentType, documentTypeConfidence, patientName, patientDOB, patientPHN, keyFields = {}, _pageImage, ...rest } = extracted;
+  // Omit the image blob from the dev panel — it would be unreadable noise.
+  const _rawExtracted = { documentType, documentTypeConfidence, patientName, patientDOB, patientPHN, keyFields, ...rest };
+
+  const typeMap = {
+    referral: 'Referral', lab_result: 'Lab result',
+    imaging_report: 'Diagnostic imaging report',
+    consult_note: 'Specialist consult note',
+    prescription: 'Prescription renewal', unknown: null,
+  };
+  const type    = typeMap[documentType] ?? null;
+  const typeConf = (documentTypeConfidence ?? 0) / 100;
+
+  const { matchId, matchConf, candidates } = matchToRoster(extracted);
+  const matchedPatient = matchId ? patientById(matchId) : null;
+  const autoFile = !!(matchId && matchConf >= AUTO_FILE_THRESHOLD && type && typeConf >= AUTO_FILE_THRESHOLD);
+  const hasPatientInfo = !!(patientName || patientPHN || patientDOB);
+  const isNewPatient = !matchId && candidates.length === 0 && hasPatientInfo;
+
+  let reviewReason = '';
+  if (!autoFile) {
+    if (isNewPatient) {
+      reviewReason = 'No chart on the roster matches this name, date of birth, or health number. This looks like a new patient — please verify and create a chart if appropriate.';
+    } else if (candidates.length > 1) {
+      reviewReason = 'More than one roster patient partially matches this document. Please confirm the correct patient before filing.';
+    } else {
+      reviewReason = 'The patient match or document type confidence is below the auto-file threshold. Please verify both before filing.';
+    }
+  }
+
+  // Fields list for "Key information pulled out" panel
+  const fields = [];
+  Object.entries(keyFields).forEach(([k, v]) => {
+    if (typeof v === 'string' && v && fields.length < 5)
+      fields.push([k.replace(/([A-Z])/g, ' $1').replace(/^[a-z]/, (c) => c.toUpperCase()), v]);
+  });
+  if (Array.isArray(keyFields.testResults)) {
+    keyFields.testResults.slice(0, 3).forEach((r) => {
+      const val = formatTestResult(r);
+      if (r.name && val && fields.length < 8) fields.push([r.name, val]);
+    });
+  }
+
+  const now = new Date();
+  const t = `${now.getHours().toString().padStart(2, '0')}:${now.getMinutes().toString().padStart(2, '0')}`;
+  const docMeta = [
+    patientName && ['Patient', patientName],
+    patientPHN  && ['PHN',     String(patientPHN)],
+    patientDOB  && ['DOB',     patientDOB],
+  ].filter(Boolean);
+  const docBody = Object.entries(keyFields)
+    .filter(([, v]) => typeof v === 'string' && v)
+    .slice(0, 3)
+    .map(([k, v]) => `${k.replace(/([A-Z])/g, ' $1').replace(/^[a-z]/, (c) => c.toUpperCase())}: ${v}`);
+
+  // Pre-build FHIR resources from the real extracted data (shown in FHIR view)
+  const fhirResources = buildFhirBundle(extracted).entry.map((e) => e.resource);
+
+  return {
+    id: `FX-UP-${Date.now().toString().slice(-5)}`,
+    from: keyFields.orderingProvider || keyFields.consultant || 'Uploaded document',
+    channel: 'Direct upload',
+    receivedAt: t,
+    pages: 1,
+    isLive: true,
+    pageImage: _pageImage || null,
+    type,
+    typeConf,
+    matchId:  autoFile ? matchId : null,
+    matchConf: matchConf || null,
+    candidates,
+    routedTo: autoFile && matchedPatient ? `EMR · ${matchedPatient.name}` : null,
+    status:   autoFile ? 'filed' : 'review',
+    filedBy:  autoFile ? 'auto'  : null,
+    dataVerified: false,
+    reviewReason: autoFile ? undefined : reviewReason,
+    isNewPatient: isNewPatient || undefined,
+    newDemographics: isNewPatient ? {
+      name:  patientName || 'Unknown',
+      dob:   patientDOB  || '—',
+      phn:   patientPHN  ? String(patientPHN) : '—',
+      sex:   '—', phone: '—',
+    } : undefined,
+    fields,
+    fhirResources,
+    _rawExtracted,
+    doc: {
+      heading: (type || 'DOCUMENT').toUpperCase(),
+      subhead: keyFields.orderingProvider || keyFields.consultant || 'Uploaded via FaxBridge',
+      meta: docMeta,
+      body: docBody.length > 0 ? docBody : ['Document uploaded and processed by FaxBridge AI.'],
+    },
+  };
+}
+
+function DevPanel({ data }) {
+  const [open, setOpen] = useState(false);
+  const [copied, setCopied] = useState(false);
+  const json = JSON.stringify(data, null, 2);
+  function copy() {
+    navigator.clipboard.writeText(json).then(() => { setCopied(true); setTimeout(() => setCopied(false), 2000); });
+  }
+  return (
+    <div className="dev-panel">
+      <button className="dev-toggle" onClick={() => setOpen((o) => !o)}>
+        <span className="dev-label">Developer · raw /api/extract response</span>
+        <span className="dev-chevron">{open ? '▲' : '▼'}</span>
+      </button>
+      {open && (
+        <div className="dev-body">
+          <button className="dev-copy" onClick={copy}>{copied ? 'Copied!' : 'Copy JSON'}</button>
+          <pre className="dev-json">{json}</pre>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function Confidence({ value, label }) {
   const pct = Math.round(value * 100);
@@ -233,6 +428,7 @@ function QueueRow({ fax, active, onClick }) {
           <span className="row-time">{fax.receivedAt}</span>
         </span>
         <span className="row-from">{fax.from}</span>
+        {fax.isLive && <span className="live-badge">Live upload</span>}
       </span>
       <span className="row-pill"><StatusPill status={fax.status} filedBy={fax.filedBy} /></span>
     </button>
@@ -247,29 +443,45 @@ function DocPreview({ fax }) {
         <span>INBOUND FAX · {fax.id}</span>
         <span>{fax.pages} {fax.pages === 1 ? "page" : "pages"}</span>
       </div>
-      <div className="doc-paper">
-        <div className="doc-heading">{d.heading}</div>
-        <div className="doc-subhead">{d.subhead}</div>
-        <div className="doc-meta">
-          {d.meta.map(([k, v]) => (
-            <div className="doc-meta-row" key={k}><span>{k}</span><span>{v}</span></div>
-          ))}
+      {fax.pageImage ? (
+        <div className="doc-img-wrap">
+          <img
+            src={`data:image/png;base64,${fax.pageImage}`}
+            alt="Uploaded fax — page 1"
+            className="doc-img"
+          />
         </div>
-        <div className="doc-body">
-          {d.body.map((line, i) => <p key={i}>{line}</p>)}
+      ) : fax.pdfUrl ? (
+        <div className="doc-pdf-wrap">
+          <iframe
+            src={`${fax.pdfUrl}#toolbar=0&navpanes=0&scrollbar=0&view=FitH`}
+            className="doc-pdf"
+            title={`Fax ${fax.id}`}
+          />
         </div>
-      </div>
+      ) : d ? (
+        <div className="doc-paper">
+          <div className="doc-heading">{d.heading}</div>
+          <div className="doc-subhead">{d.subhead}</div>
+          <div className="doc-meta">
+            {d.meta.map(([k, v]) => (
+              <div className="doc-meta-row" key={k}><span>{k}</span><span>{v}</span></div>
+            ))}
+          </div>
+          <div className="doc-body">
+            {d.body.map((line, i) => <p key={i}>{line}</p>)}
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }
 
 // --- FHIR generation -------------------------------------------------------
-// Illustrative resources. Profile URLs stand in for the published CA Core+ /
-// CA:eReC canonicals. The point is to show fax becoming computable data, with
-// status and Provenance encoding the human-in-the-loop.
+// Illustrative FHIR R4 resources. The point is to show fax becoming computable
+// data, with status and Provenance encoding the human-in-the-loop.
 
 const PHN_SYSTEM = "https://fhir.infoway-inforoute.ca/NamingSystem/ca-bc-patient-hcn";
-const CA_PROFILE = "https://fhir.infoway-inforoute.ca/io/StructureDefinition";
 
 function patientRef(fax, registeredName) {
   if (fax.matchId) {
@@ -303,7 +515,6 @@ function provenance(fax, verified, resourceTypes) {
 function docReference(fax, verified) {
   return {
     resourceType: "DocumentReference",
-    meta: { profile: [`${CA_PROFILE}/profile-documentreference`] },
     status: "current",
     type: { text: fax.type || "Unclassified inbound document" },
     subject: patientRef(fax),
@@ -322,7 +533,7 @@ function buildBundle(fax, verified, registeredName) {
 
   if (fax.type === "Specialist consult note") {
     res.push({
-      resourceType: "Condition", meta: { profile: [`${CA_PROFILE}/profile-condition`] },
+      resourceType: "Condition",
       clinicalStatus: { coding: [{ code: "active" }] },
       code: { coding: [{ system: "http://snomed.info/sct", code: "22298006", display: "Myocardial infarction" }], text: "Post-MI, follow-up" },
       subject: patientRef(fax, registeredName), verificationStatus: { text: verified ? "confirmed" : "provisional" },
@@ -369,7 +580,7 @@ function buildBundle(fax, verified, registeredName) {
   } else if (fax.type === "Referral" || fax.isNewPatient) {
     if (fax.isNewPatient) {
       res.unshift({
-        resourceType: "Patient", meta: { profile: [`${CA_PROFILE}/profile-patient`] },
+        resourceType: "Patient",
         identifier: [{ system: PHN_SYSTEM, value: fax.newDemographics.phn.replace(/ /g, "") }],
         name: [{ family: "Okonkwo", given: ["Amara"] }],
         gender: "female", birthDate: fax.newDemographics.dob,
@@ -377,7 +588,7 @@ function buildBundle(fax, verified, registeredName) {
       });
     }
     res.push({
-      resourceType: "ServiceRequest", meta: { profile: [`${CA_PROFILE}/CA-eReC/profile-servicerequest`] },
+      resourceType: "ServiceRequest",
       status: reqStatus, intent: "order",
       code: { text: "Referral — establish primary care" },
       subject: patientRef(fax, registeredName),
@@ -405,7 +616,7 @@ function prune(obj) {
 }
 
 function FhirView({ fax, verified, registeredName }) {
-  if (!fax.type) {
+  if (!fax.type && !fax.fhirResources) {
     return (
       <div className="fhir-wrap">
         <div className="fhir-banner fhir-banner-warn">
@@ -416,12 +627,12 @@ function FhirView({ fax, verified, registeredName }) {
       </div>
     );
   }
-  const bundle = buildBundle(fax, verified, registeredName).map(prune);
+  const bundle = (fax.fhirResources || buildBundle(fax, verified, registeredName)).map(prune);
   const types = [...new Set(bundle.map((r) => r.resourceType))];
   return (
     <div className="fhir-wrap">
       <div className="fhir-caption">
-        FHIR Bundle · {bundle.length} resources · CA Core+ / CA:eReC aligned
+        FHIR Bundle · {bundle.length} resources · FHIR R4
       </div>
       {verified ? (
         <div className="fhir-banner fhir-banner-good">
@@ -440,7 +651,7 @@ function FhirView({ fax, verified, registeredName }) {
         {types.map((t) => <span className="fhir-chip" key={t}>{t}</span>)}
       </div>
       {bundle.map((r, i) => <ResourceCard key={i} res={r} verified={verified} />)}
-      <div className="fhir-note">Profile URLs are illustrative; the final build targets the published CA Core+ and CA:eReC canonicals. Codes shown are LOINC and SNOMED CT.</div>
+      <div className="fhir-note">Codes shown are LOINC and SNOMED CT.</div>
     </div>
   );
 }
@@ -470,6 +681,8 @@ export default function InboundFaxConsole() {
   const [justFiled, setJustFiled] = useState(null);
   const [registeredName, setRegisteredName] = useState(null);
   const [view, setView] = useState("human");
+  const fileInputRef = useRef(null);
+  const [uploadState, setUploadState] = useState(null); // null | 'loading' | { error: string }
 
   // One item lands as "processing" and resolves shortly, to show the intake is live.
   useEffect(() => {
@@ -514,7 +727,7 @@ export default function InboundFaxConsole() {
       prev.map((f) =>
         f.id === faxId
           ? { ...f, status: "filed", filedBy: "manual", matchId: patientId,
-              type: type || f.type, routedTo: `Accuro · ${p.name}`, dataVerified: true }
+              type: type || f.type, routedTo: `EMR · ${p.name}`, dataVerified: true }
           : f
       )
     );
@@ -526,7 +739,7 @@ export default function InboundFaxConsole() {
       prev.map((f) =>
         f.id === faxId
           ? { ...f, status: "filed", filedBy: "manual",
-              routedTo: `Accuro · ${name} (new chart)`, dataVerified: true }
+              routedTo: `EMR · ${name} (new chart)`, dataVerified: true }
           : f
       )
     );
@@ -535,6 +748,23 @@ export default function InboundFaxConsole() {
 
   function verifyData(faxId) {
     setFaxes((prev) => prev.map((f) => (f.id === faxId ? { ...f, dataVerified: true } : f)));
+  }
+
+  async function handleUpload(file) {
+    setUploadState('loading');
+    try {
+      const body = new FormData();
+      body.append('file', file);
+      const res  = await fetch('/api/extract', { method: 'POST', body });
+      const json = await res.json();
+      if (!res.ok) throw new Error(json.error || `Server error ${res.status}`);
+      const fax = extractedToFax(json);
+      setFaxes((prev) => [fax, ...prev]);
+      setSelectedId(fax.id);
+      setUploadState(null);
+    } catch (err) {
+      setUploadState({ error: err.message || 'Could not read this document. Please try again.' });
+    }
   }
 
   return (
@@ -549,7 +779,32 @@ export default function InboundFaxConsole() {
             <span className="brand-sub">Fax intake · Westside Family Practice</span>
           </span>
         </div>
-        <span className="demo-tag">Concept prototype · demo data only</span>
+        <div className="topbar-right">
+          {import.meta.env.VITE_ENABLE_UPLOAD === 'true' && (
+            <>
+              {uploadState === 'loading' ? (
+                <span className="upload-loading"><span className="dot-pulse" />Reading document…</span>
+              ) : (
+                <button className="upload-btn" onClick={() => fileInputRef.current?.click()}>
+                  <Upload size={14} strokeWidth={2} /> Upload a fax
+                </button>
+              )}
+              {uploadState?.error && (
+                <span className="upload-error" title={uploadState.error}>
+                  {uploadState.error.length > 42 ? uploadState.error.slice(0, 42) + '…' : uploadState.error}
+                </span>
+              )}
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".pdf,application/pdf"
+                style={{ display: 'none' }}
+                onChange={(e) => { const f = e.target.files[0]; if (f) handleUpload(f); e.target.value = ''; }}
+              />
+            </>
+          )}
+          <span className="demo-tag">Concept prototype · demo data only</span>
+        </div>
       </header>
 
       <section className="thesis">
@@ -757,7 +1012,7 @@ export default function InboundFaxConsole() {
                         {selected.fields.map(([k, v]) => (
                           <div className="field-row" key={k}>
                             <dt>{k}</dt>
-                            <dd className={v.includes("▲") ? "field-flag" : ""}>{v}</dd>
+                            <dd className={/[▲▼!]/.test(v) ? "field-flag" : ""}>{v}</dd>
                           </div>
                         ))}
                       </dl>
@@ -802,9 +1057,11 @@ export default function InboundFaxConsole() {
                       <div className="routed-warn">
                         <AlertTriangle size={16} />
                         <div>
-                          <div className="routed-h">{selected.isNewPatient ? "No chart exists yet" : "Held for a person"}</div>
+                          <div className="routed-h">{selected.allIdentifiersNull ? "Cannot attribute document" : selected.isNewPatient ? "No chart exists yet" : "Held for a person"}</div>
                           <div className="routed-sub">
-                            {selected.isNewPatient
+                            {selected.allIdentifiersNull
+                              ? "No patient identifiers were found. The document cannot be automatically attributed to any chart."
+                              : selected.isNewPatient
                               ? "The tool won't create a patient on its own. Creating or merging charts is a person's call, to avoid duplicates and misdirected records."
                               : `Below the ${Math.round(AUTO_FILE_THRESHOLD * 100)}% threshold. The tool won't guess on a patient match.`}
                           </div>
@@ -822,6 +1079,9 @@ export default function InboundFaxConsole() {
                   )}
                 </div>
               </div>
+              {selected.isLive && selected._rawExtracted && (
+                <DevPanel data={selected._rawExtracted} />
+              )}
             </>
           )}
         </main>
@@ -933,6 +1193,10 @@ const css = `
 .fax-app .doc-body p{font-family:var(--font-mono); font-size:12px; line-height:1.95; margin:0; color:#33424F}
 .fax-app .doc-bad .doc-paper{filter:blur(.6px) contrast(.82) brightness(1.05); opacity:.72; transform:rotate(-.5deg)}
 .fax-app .doc-bad .doc-body p{color:#6C7986}
+.fax-app .doc-img-wrap{background:#D8D4CF; padding:10px}
+.fax-app .doc-img{width:100%; display:block; border-radius:2px; box-shadow:0 2px 10px rgba(0,0,0,.18)}
+.fax-app .doc-pdf-wrap{aspect-ratio:17/22; overflow:hidden; background:#fff; position:relative}
+.fax-app .doc-pdf{position:absolute; top:-14px; left:-1px; width:calc(100% + 2px); height:calc(100% + 28px); border:none; display:block}
 
 /* readout cards */
 .fax-app .readout{display:flex; flex-direction:column; gap:12px}
@@ -1061,4 +1325,23 @@ const css = `
 @media (prefers-reduced-motion:reduce){
   .fax-app *{animation:none !important; transition:none !important}
 }
+
+/* upload button & live badge */
+.fax-app .topbar-right{display:flex; align-items:center; gap:10px}
+.fax-app .upload-btn{display:flex; align-items:center; gap:6px; font-family:var(--font-sans); font-size:13px; font-weight:600; color:var(--brand-ink); background:var(--brand-tint); border:1px solid #BFE0DB; border-radius:8px; padding:7px 12px; transition:.15s}
+.fax-app .upload-btn:hover{background:#d0e9e5; border-color:var(--brand)}
+.fax-app .upload-loading{display:flex; align-items:center; gap:7px; font-size:13px; color:var(--muted)}
+.fax-app .upload-error{font-size:11.5px; color:var(--warn); background:var(--warn-tint); border:1px solid var(--warn-line); border-radius:6px; padding:4px 9px; max-width:200px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; cursor:default}
+.fax-app .live-badge{font-family:var(--font-mono); font-size:10px; font-weight:500; background:var(--brand-tint); color:var(--brand-ink); border:1px solid #BFE0DB; border-radius:4px; padding:1px 6px; align-self:flex-start; margin-top:3px}
+
+/* dev panel — temporary; remove when no longer needed */
+.fax-app .dev-panel{margin-top:18px; border:1px dashed #8A9BAA; border-radius:10px; overflow:hidden}
+.fax-app .dev-toggle{display:flex; align-items:center; justify-content:space-between; width:100%; background:var(--surface-2); border:none; padding:9px 14px; cursor:pointer; text-align:left; transition:.15s}
+.fax-app .dev-toggle:hover{background:#E8ECF0}
+.fax-app .dev-label{font-family:var(--font-mono); font-size:11px; font-weight:500; color:var(--muted); text-transform:uppercase; letter-spacing:.04em}
+.fax-app .dev-chevron{font-family:var(--font-mono); font-size:10px; color:var(--faint)}
+.fax-app .dev-body{position:relative; border-top:1px dashed #8A9BAA; background:var(--surface-2)}
+.fax-app .dev-copy{position:absolute; top:9px; right:12px; font-family:var(--font-mono); font-size:11px; background:var(--surface); border:1px solid var(--line); border-radius:6px; padding:3px 10px; color:var(--muted); cursor:pointer; transition:.15s; z-index:1}
+.fax-app .dev-copy:hover{border-color:var(--brand); color:var(--brand-ink)}
+.fax-app .dev-json{margin:0; padding:12px 14px; padding-top:40px; font-family:var(--font-mono); font-size:11px; line-height:1.65; color:#4A6070; white-space:pre-wrap; word-break:break-all; text-align:left; max-height:380px; overflow-y:auto}
 `;

@@ -10,7 +10,10 @@
     "preview": "vite preview"
   },
   "dependencies": {
+    "canvas": "^3.2.3",
+    "formidable": "^3.5.4",
     "lucide-react": "^1.22.0",
+    "pdfjs-dist": "^3.11.174",
     "react": "^19.2.7",
     "react-dom": "^19.2.7"
   },
@@ -24,5 +27,8 @@
     "eslint-plugin-react-refresh": "^0.5.3",
     "globals": "^17.6.0",
     "vite": "^8.1.0"
+  },
+  "allowScripts": {
+    "canvas@3.2.3": true
   }
 }
